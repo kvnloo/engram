@@ -7,12 +7,12 @@ the operation needs is a refusal. A refusal is never permission.
 Request  : {"op", "role", "owner_id", "pid", "expect_gb", "quantum_ms", "lease_id", "req_id"}
            op   in acquire | renew | release | revoke | status | ping
            role in interactive | batch
+           lease_id is null when unused (non-empty 1..64 char string when present).
 Response : {"ok", "verdict", "lease_id", "epoch", "role", "pressure_tier", "expires_at", "quantum_ms",
             "reason", "req_id"}
-           verdict "grant" (acquire/renew), "released", "revoked", "status", "pong", or a refusal
-           (deny, hold, shed, emergency, expired, unknown_lease, error). `expires_at` is seconds on the
-           host's monotonic clock (comparable across local processes), `pressure_tier` is home's
-           ADMIT | HOLD | SHED | EMERGENCY.
+           verdict in grant | wait | refuse | revoked | ok (home tools/llm_gate_broker.py v1).
+           `expires_at` is Unix epoch seconds (`time.time()`) or null for unbounded interactive leases;
+           `pressure_tier` is home's ADMIT | HOLD | SHED | EMERGENCY.
 
 Retained lease contract (llm_gate.py): batch TTL 5 s, renew every 2 s, grant only after 250 ms of
 interactive idle, one outstanding batch lease, revoked the instant interactive work arrives.
@@ -56,7 +56,7 @@ class Lease:
     owner_id: str
     pressure_tier: str
     expires_at: float
-    quantum_ms: int
+    quantum_ms: float
 
     def live(self, now: float) -> bool:
         return now < self.expires_at
@@ -82,7 +82,7 @@ class GateClient:
         pid: Optional[int] = None,
         timeout_s: float = 0.5,
         env: Mapping[str, str] = os.environ,
-        clock: Callable[[], float] = time.monotonic,
+        clock: Callable[[], float] = time.time,
     ):
         self.env = env
         self.socket_path = socket_path or default_socket_path(env)
@@ -92,14 +92,14 @@ class GateClient:
         self.clock = clock
 
     # -- transport -----------------------------------------------------------------------------------------
-    def _call(self, op: str, *, role: str = "batch", expect_gb: float = 0.0, quantum_ms: int = 0, lease_id: str = "") -> dict:
+    def _call(self, op: str, *, role: str = "batch", expect_gb: float = 0.0, quantum_ms: float = 0.0, lease_id: Optional[str] = None) -> dict:
         bad = forbidden_config(self.env)
         if bad:
             raise GateRefused("forbidden_config", bad)  # refused before any I/O, long before a GPU import
         if op not in OPS or role not in ROLES:
             raise ValueError(f"bad op/role: {op}/{role}")
         req = {"op": op, "role": role, "owner_id": self.owner_id, "pid": self.pid, "expect_gb": float(expect_gb),
-               "quantum_ms": int(quantum_ms), "lease_id": lease_id, "req_id": uuid.uuid4().hex}
+               "quantum_ms": float(quantum_ms), "lease_id": lease_id or None, "req_id": uuid.uuid4().hex}
         payload = (json.dumps(req, sort_keys=True, separators=(",", ":")) + "\n").encode()
         if not os.path.exists(self.socket_path):
             raise GateRefused("broker_absent", self.socket_path)
@@ -137,18 +137,22 @@ class GateClient:
         return GateRefused(str(resp.get("verdict") or "denied"), f"{what}: {resp.get('reason')}")
 
     def _lease(self, resp: dict, role: str, owner_id: str) -> Lease:
+        exp_raw = resp["expires_at"]
+        exp_ok = (isinstance(exp_raw, (int, float)) and not isinstance(exp_raw, bool)) or (role == "interactive" and exp_raw is None)
+        q_raw = resp["quantum_ms"]
+        q_ok = isinstance(q_raw, (int, float)) and not isinstance(q_raw, bool)
         ok = (
             resp["ok"] is True and resp["verdict"] == "grant" and resp["role"] == role
             and isinstance(resp["lease_id"], str) and resp["lease_id"]
             and isinstance(resp["epoch"], int) and not isinstance(resp["epoch"], bool)
-            and isinstance(resp["expires_at"], (int, float)) and not isinstance(resp["expires_at"], bool)
-            and isinstance(resp["quantum_ms"], int) and resp["pressure_tier"] in TIERS
+            and exp_ok and q_ok and resp["pressure_tier"] in TIERS
         )
         if not ok:
             raise GateRefused("grant_malformed", json.dumps({k: resp.get(k) for k in ("ok", "verdict", "role")}))
         if role == "batch" and resp["pressure_tier"] != "ADMIT":
             raise GateRefused("pressure_not_admit", resp["pressure_tier"])  # batch only ever runs under ADMIT
-        lease = Lease(resp["lease_id"], resp["epoch"], role, owner_id, resp["pressure_tier"], float(resp["expires_at"]), resp["quantum_ms"])
+        expires_at = float("inf") if exp_raw is None else float(exp_raw)
+        lease = Lease(resp["lease_id"], resp["epoch"], role, owner_id, resp["pressure_tier"], expires_at, float(q_raw))
         if not lease.live(self.clock()):
             raise GateRefused("grant_already_expired")
         return lease
@@ -159,21 +163,21 @@ class GateClient:
             r = self._call("ping")
         except GateRefused:
             return False
-        return r["ok"] is True and r["verdict"] == "pong"
+        return r["ok"] is True and r["verdict"] == "ok"
 
     def status(self) -> dict:
         r = self._call("status")
-        if r["ok"] is not True or r["verdict"] != "status":
+        if r["ok"] is not True or r["verdict"] != "ok":
             raise self._refuse(r, "status")
         return r
 
-    def acquire(self, role: str, expect_gb: float, quantum_ms: int = 0) -> Lease:
+    def acquire(self, role: str, expect_gb: float, quantum_ms: float = 0.0) -> Lease:
         r = self._call("acquire", role=role, expect_gb=expect_gb, quantum_ms=quantum_ms)
         if r["ok"] is not True or r["verdict"] != "grant":
             raise self._refuse(r, f"acquire {role}")
         return self._lease(r, role, self.owner_id)
 
-    def renew(self, lease: Lease, quantum_ms: int = 0) -> Lease:
+    def renew(self, lease: Lease, quantum_ms: float = 0.0) -> Lease:
         """Re-validate with the broker immediately before a dispatch. A revoked lease is never renewed."""
         r = self._call("renew", role=lease.role, quantum_ms=quantum_ms, lease_id=lease.lease_id)
         if r["ok"] is not True or r["verdict"] != "grant" or r["lease_id"] != lease.lease_id:
@@ -184,13 +188,13 @@ class GateClient:
 
     def release(self, lease: Lease) -> None:
         r = self._call("release", role=lease.role, lease_id=lease.lease_id)
-        if r["ok"] is not True or r["verdict"] != "released":
+        if r["ok"] is not True or r["verdict"] != "ok":
             raise self._refuse(r, "release")
 
-    def revoke(self, role: str = "batch", lease_id: str = "") -> None:
+    def revoke(self, role: str = "batch", lease_id: Optional[str] = None) -> None:
         """Ask the broker to revoke batch lease(s): interactive work arrived, or the owner is shedding."""
         r = self._call("revoke", role=role, lease_id=lease_id)
-        if r["ok"] is not True or r["verdict"] != "revoked":
+        if r["ok"] is not True or r["verdict"] not in ("revoked", "ok"):
             raise self._refuse(r, "revoke")
 
     def require_live(self, lease: Lease) -> Lease:

@@ -17,7 +17,7 @@ class GateClientTests(unittest.TestCase):
 
     def test_ping_and_status(self):
         self.assertTrue(self.client.ping())
-        self.assertEqual(self.client.status()["verdict"], "status")
+        self.assertEqual(self.client.status()["verdict"], "ok")
 
     def test_acquire_renew_release(self):
         self.clock.advance(1)
@@ -36,7 +36,7 @@ class GateClientTests(unittest.TestCase):
         self.client.acquire("batch", 10.0)
         with self.assertRaises(GateRefused) as cm:
             GateClient(self.broker.path, "t2", env={}, clock=self.clock).acquire("batch", 10.0)
-        self.assertEqual(cm.exception.reason, "deny")
+        self.assertEqual(cm.exception.reason, "wait")
 
     def test_interactive_revokes_batch_and_idle_window(self):
         self.clock.advance(1)
@@ -55,7 +55,7 @@ class GateClientTests(unittest.TestCase):
             self.broker.tier = tier
             with self.assertRaises(GateRefused) as cm:
                 self.client.acquire("batch", 10.0)
-            self.assertEqual(cm.exception.reason, tier.lower())
+            self.assertEqual(cm.exception.reason, "refuse")
 
     def test_expiry_without_renew(self):
         self.clock.advance(1)

@@ -122,16 +122,16 @@ class MockGateBroker:
     def _resp(self, req: dict, ok: bool, verdict: str, reason: str = "", lease: Optional[dict] = None) -> dict:
         lease = lease or {}
         return {
-            "ok": ok, "verdict": verdict, "lease_id": lease.get("lease_id", ""), "epoch": self.epoch,
-            "role": lease.get("role", req.get("role", "")), "pressure_tier": self.tier,
-            "expires_at": lease.get("expires_at", 0.0), "quantum_ms": lease.get("quantum_ms", 0),
+            "v": 1, "ok": ok, "verdict": verdict, "lease_id": lease.get("lease_id"), "epoch": self.epoch,
+            "role": lease.get("role"), "pressure_tier": self.tier,
+            "expires_at": lease.get("expires_at"), "quantum_ms": float(lease.get("quantum_ms", 0.0)),
             "reason": reason, "req_id": req.get("req_id", ""),
         }
 
     def _grant(self, req: dict, now: float, role: str) -> dict:
         self.epoch += 1
         lease = {"lease_id": uuid.uuid4().hex, "role": role, "owner_id": req["owner_id"], "expires_at": now + TTL_S,
-                 "quantum_ms": int(req.get("quantum_ms") or 0)}
+                 "quantum_ms": float(req.get("quantum_ms") or 0.0)}
         self.lease = lease
         self.grants.append({"lease_id": lease["lease_id"], "role": role, "start": now, "end": None})
         return lease
@@ -139,11 +139,13 @@ class MockGateBroker:
     def _dispatch(self, req: dict) -> dict:
         now = self.clock()
         self._expire(now)
+        if req.get("lease_id") == "":
+            return self._resp(req, False, "refuse", "bad request: lease_id must be a 1..64 char string")
         op, role = req.get("op"), req.get("role")
         if op == "ping":
-            return self._resp(req, True, "pong")
+            return self._resp(req, True, "ok", "pong")
         if op == "status":
-            return self._resp(req, True, "status", lease=self.lease)
+            return self._resp(req, True, "ok", lease=self.lease)
         if op == "acquire":
             if role == "interactive":
                 self.last_interactive = now
@@ -151,18 +153,18 @@ class MockGateBroker:
                     self._end(now)  # batch is revoked the instant interactive arrives
                     self.epoch += 1
                 return self._resp(req, True, "grant", lease={"lease_id": uuid.uuid4().hex, "role": "interactive",
-                                                             "expires_at": now + TTL_S, "quantum_ms": 0})
+                                                             "expires_at": now + TTL_S, "quantum_ms": 0.0})
             if self.tier != "ADMIT":
-                return self._resp(req, False, self.tier.lower(), f"pressure {self.tier}")
+                return self._resp(req, False, "refuse", f"pressure {self.tier}")
             if now - self.last_interactive < IDLE_S:
-                return self._resp(req, False, "deny", "interactive_active")
+                return self._resp(req, False, "wait", "interactive_active")
             if self.lease:
-                return self._resp(req, False, "deny", "batch_held")
+                return self._resp(req, False, "wait", "batch_held")
             return self._resp(req, True, "grant", lease=self._grant(req, now, "batch"))
         cur = self.lease
         if op == "renew":
             if not cur or cur["lease_id"] != req.get("lease_id"):
-                return self._resp(req, False, "unknown_lease", "revoked_or_expired")
+                return self._resp(req, False, "revoked", "revoked_or_expired")
             if self.tier != "ADMIT" or now - self.last_interactive < IDLE_S:
                 self._end(now)
                 return self._resp(req, False, "revoked", "pressure_or_interactive")
@@ -170,15 +172,15 @@ class MockGateBroker:
             return self._resp(req, True, "grant", lease=cur)
         if op == "release":
             if not cur or cur["lease_id"] != req.get("lease_id"):
-                return self._resp(req, False, "unknown_lease")
+                return self._resp(req, False, "refuse", "unknown_lease")
             self._end(now)
-            return self._resp(req, True, "released")
+            return self._resp(req, True, "ok", "released")
         if op == "revoke":
-            if cur and req.get("lease_id") in ("", cur["lease_id"]):
+            if cur and req.get("lease_id") in (None, cur["lease_id"]):
                 self._end(now)
                 self.epoch += 1
             return self._resp(req, True, "revoked")
-        return self._resp(req, False, "error", "bad_op")
+        return self._resp(req, False, "refuse", "bad_op")
 
     # -- audit ---------------------------------------------------------------------------------------------
     def max_overlap(self) -> int:

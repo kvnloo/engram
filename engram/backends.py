@@ -14,6 +14,7 @@ import sys
 from dataclasses import dataclass, field
 from typing import Callable, Optional
 
+from .gate_client import GateClient
 from .gpu_guard import require_gpu_free
 from .prefix_cache import HybridLayout, HybridState, PrefixStateCache
 
@@ -152,8 +153,10 @@ class VoltronMLXBackend(Backend):
         maxT: int = 4096,
         layout: Optional[HybridLayout] = None,
         src_dir: Optional[str] = None,
+        gate: Optional[GateClient] = None,
     ):
-        require_gpu_free()  # raises GPUBusy unless opted in and GPU is free; mlx never imported before this
+        self.gate = gate or GateClient()
+        self.lease = require_gpu_free(self.gate)  # GPUBusy unless opted in AND the broker grants; mlx never imported before this
         resolved_src = src_dir or mlx_src_dir()
         if not resolved_src:
             raise RuntimeError("Set ENGRAM_MLX_SRC (or pass src_dir) pointing to the directory containing lfm3_mlx.py")

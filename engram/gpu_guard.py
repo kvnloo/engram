@@ -1,12 +1,16 @@
-"""Zero-GPU-contention guard. Nothing in this package touches the GPU unless BOTH hold:
-  1. env ENGRAM_ALLOW_GPU=1 (or legacy L1_ALLOW_GPU=1; tests and CI never set it), and
-  2. no sibling GPU job is detected (process scan + optional lock file).
-`import mlx` is only ever performed behind `require_gpu_free()`."""
+"""Zero-GPU-contention guard. Nothing in this package touches the GPU unless ALL hold:
+  1. env ENGRAM_ALLOW_GPU=1 (or legacy L1_ALLOW_GPU=1; tests and CI never set it),
+  2. MLX_DSPARK_FORCE_SMALL_M is unset, and
+  3. the llm_gate broker grants a batch lease (atomic, TTL'd, revocable; see gate_client.py).
+The old `ps`-grep scan was racy (check-then-act) and is now diagnostics only: `busy_processes` never
+grants anything. `import mlx` is only ever performed behind `require_gpu_free()`."""
 from __future__ import annotations
 
 import os
 import subprocess
-from typing import Iterable
+from typing import Iterable, Optional
+
+from .gate_client import GateClient, GateRefused, Lease
 
 SIBLING_PATTERNS = (
     "voltron-nonmc-suite",
@@ -54,13 +58,17 @@ def gpu_opt_in() -> bool:
     return os.environ.get("ENGRAM_ALLOW_GPU") == "1" or os.environ.get("L1_ALLOW_GPU") == "1"
 
 
-def require_gpu_free(ps_output: str | None = None) -> None:
-    """Raise unless the operator opted in AND no sibling GPU job runs. Call before any mlx import / weight load."""
+def require_gpu_free(client: Optional[GateClient] = None, *, expect_gb: float = 10.0, quantum_ms: int = 0) -> Lease:
+    """Return a granted batch Lease or raise GPUBusy. Call before any mlx import / weight load.
+
+    Fail closed: no opt-in, a forbidden env, an absent/unreachable broker, or any verdict other than
+    `grant` under ADMIT raises. A stale lock file also refuses (operator override, kept from v0)."""
     if not gpu_opt_in():
         raise GPUBusy("GPU use not enabled: set ENGRAM_ALLOW_GPU=1 (or L1_ALLOW_GPU=1)")
     lock = lock_file_path()
     if os.path.exists(lock):
         raise GPUBusy(f"GPU lock file present: {lock}")
-    hits = busy_processes(ps_output=ps_output)
-    if hits:
-        raise GPUBusy("sibling GPU job detected: " + hits[0])
+    try:
+        return (client or GateClient()).acquire("batch", expect_gb, quantum_ms)
+    except GateRefused as e:
+        raise GPUBusy(f"gate refused: {e}") from e

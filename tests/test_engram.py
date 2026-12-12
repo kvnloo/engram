@@ -16,6 +16,7 @@ from engram import (
     canonical_action_hash,
     make_keys,
     messages_to_prompt,
+    busy_processes,
     require_gpu_free,
     shared_prefix_text,
 )
@@ -138,14 +139,26 @@ def test_mock_backend_reuses_shared_prefix_across_batch():
     assert prefixes.hits == 3
 
 
-def test_gpu_guard_refuses_without_opt_in_or_with_sibling(monkeypatch):
+def test_gpu_guard_refuses_without_opt_in_or_without_broker(monkeypatch, tmp_path):
+    from engram.gate_client import GateClient
+    from tests.support import MockGateBroker
+
     monkeypatch.delenv("ENGRAM_ALLOW_GPU", raising=False)
     monkeypatch.delenv("L1_ALLOW_GPU", raising=False)
+    monkeypatch.setenv("ENGRAM_GPU_LOCK", str(tmp_path / "no.lock"))
+    dead = GateClient(socket_path=str(tmp_path / "absent.sock"), env={})
     with pytest.raises(GPUBusy):
-        require_gpu_free(ps_output="")
+        require_gpu_free(dead)  # no opt-in
 
     monkeypatch.setenv("ENGRAM_ALLOW_GPU", "1")
     with pytest.raises(GPUBusy):
-        require_gpu_free(ps_output="99999 python3 mlx_lm.server --port 8080\n")
+        require_gpu_free(dead)  # opted in, but a missing broker is not permission
 
-    require_gpu_free(ps_output="99999 python3 -m engram.server\n")
+    with MockGateBroker() as broker:
+        client = GateClient(socket_path=broker.path, env={}, clock=broker.clock)
+        lease = require_gpu_free(client)
+        assert lease.role == "batch"
+        with pytest.raises(GPUBusy):
+            require_gpu_free(client)  # one outstanding batch lease
+    # ps scan is diagnostics only and never grants anything
+    assert busy_processes(ps_output="99999 python3 mlx_lm.server --port 8080\n")

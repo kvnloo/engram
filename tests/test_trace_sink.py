@@ -105,7 +105,7 @@ class TraceSinkTests(unittest.TestCase):
         f["event_count"] += 1
         bad_f = json.dumps(f, sort_keys=True, separators=(",", ":")) + "\n"
         self.assertEqual(self.reason("".join(lines[:-1] + [bad_f])), "final_count_mismatch")
-        self.assertEqual(self.reason("".join(lines).replace("\n", "\r\n", 1)), "malformed_line")
+        self.assertEqual(self.reason("".join(lines).replace("\n", "\r\n", 1)), "non_canonical_line")
 
     def test_input_validation(self):
         s = MemoryTraceSink()

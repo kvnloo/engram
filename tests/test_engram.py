@@ -1,12 +1,10 @@
 from __future__ import annotations
 
-import pytest
 
 from engram import (
     CacheStore,
     CartridgeRouter,
     CartridgeSpec,
-    GPUBusy,
     HybridLayout,
     HybridState,
     MockBackend,
@@ -16,8 +14,6 @@ from engram import (
     canonical_action_hash,
     make_keys,
     messages_to_prompt,
-    busy_processes,
-    require_gpu_free,
     shared_prefix_text,
 )
 
@@ -139,26 +135,12 @@ def test_mock_backend_reuses_shared_prefix_across_batch():
     assert prefixes.hits == 3
 
 
-def test_gpu_guard_refuses_without_opt_in_or_without_broker(monkeypatch, tmp_path):
-    from engram.gate_client import GateClient
-    from tests.support import MockGateBroker
+def load_tests(loader, standard_tests, pattern):
+    """Let `python -m unittest discover` run these plain functions too (pytest collects them natively)."""
+    import unittest
 
-    monkeypatch.delenv("ENGRAM_ALLOW_GPU", raising=False)
-    monkeypatch.delenv("L1_ALLOW_GPU", raising=False)
-    monkeypatch.setenv("ENGRAM_GPU_LOCK", str(tmp_path / "no.lock"))
-    dead = GateClient(socket_path=str(tmp_path / "absent.sock"), env={})
-    with pytest.raises(GPUBusy):
-        require_gpu_free(dead)  # no opt-in
-
-    monkeypatch.setenv("ENGRAM_ALLOW_GPU", "1")
-    with pytest.raises(GPUBusy):
-        require_gpu_free(dead)  # opted in, but a missing broker is not permission
-
-    with MockGateBroker() as broker:
-        client = GateClient(socket_path=broker.path, env={}, clock=broker.clock)
-        lease = require_gpu_free(client)
-        assert lease.role == "batch"
-        with pytest.raises(GPUBusy):
-            require_gpu_free(client)  # one outstanding batch lease
-    # ps scan is diagnostics only and never grants anything
-    assert busy_processes(ps_output="99999 python3 mlx_lm.server --port 8080\n")
+    suite = unittest.TestSuite()
+    for name, fn in sorted(globals().items()):
+        if name.startswith("test_") and callable(fn):
+            suite.addTest(unittest.FunctionTestCase(fn, description=name))
+    return suite

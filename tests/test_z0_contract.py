@@ -67,6 +67,7 @@ class ContractTests(unittest.TestCase):
 
     def test_no_engram_imports(self):
         import engram.z0_contract as m
-        src = open(m.__file__).read()
+        with open(m.__file__, encoding="utf-8") as fh:
+            src = fh.read()
         self.assertNotIn("from .", src)
         self.assertNotIn("import engram", src)

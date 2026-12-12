@@ -1,0 +1,38 @@
+"""engram — shared L1 response, hybrid prefix-state, verified-memory, and cartridge-routed cache for SLMs."""
+from .backends import Backend, GenResult, MockBackend, VoltronMLXBackend, messages_to_prompt, shared_prefix_text
+from .cache_store import TIERS, CacheStore, cacheable, make_keys, normalize_messages, raw_messages, tools_sha256
+from .cartridge_router import CartridgeRouter, CartridgeSpec, RouteDecision
+from .gpu_guard import GPUBusy, busy_processes, gpu_opt_in, require_gpu_free
+from .prefix_cache import HybridLayout, HybridState, PrefixStateCache, prefix_hash
+from .verified_store import ChampionRecord, GraveyardRecord, VerifiedMemoryStore, canonical_action_hash
+
+__all__ = [
+    "Backend",
+    "CacheStore",
+    "CartridgeRouter",
+    "CartridgeSpec",
+    "ChampionRecord",
+    "GPUBusy",
+    "GenResult",
+    "GraveyardRecord",
+    "HybridLayout",
+    "HybridState",
+    "MockBackend",
+    "PrefixStateCache",
+    "RouteDecision",
+    "TIERS",
+    "VerifiedMemoryStore",
+    "VoltronMLXBackend",
+    "busy_processes",
+    "cacheable",
+    "canonical_action_hash",
+    "gpu_opt_in",
+    "make_keys",
+    "messages_to_prompt",
+    "normalize_messages",
+    "prefix_hash",
+    "raw_messages",
+    "require_gpu_free",
+    "shared_prefix_text",
+    "tools_sha256",
+]

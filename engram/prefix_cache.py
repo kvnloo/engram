@@ -10,6 +10,7 @@ Eviction is LRU against a byte budget (default 2.0 GiB).
 """
 from __future__ import annotations
 
+import copy
 import hashlib
 import json
 import threading
@@ -99,15 +100,16 @@ class PrefixStateCache:
         self.bytes = 0
         self.hits = self.misses = self.evictions = self.rejected = 0
 
-    def _ns(self, model_id: str, cartridge_id: str) -> tuple:
-        # layout signature in the key: a snapshot from another layer plan can never alias
-        return (model_id, cartridge_id, self.layout.signature())
+    def _ns(self, model_id: str, cartridge_id: str, scope: str = "") -> tuple:
+        # layout signature in the key: a snapshot from another layer plan can never alias. `scope` is the opaque
+        # policy/privacy partition (engram.z0_contract.PartitionKey.scope); distinct scopes never share entries.
+        return (model_id, cartridge_id, self.layout.signature(), scope)
 
-    def put(self, model_id: str, cartridge_id: str, token_ids: Sequence[int], state: HybridState) -> bool:
+    def put(self, model_id: str, cartridge_id: str, token_ids: Sequence[int], state: HybridState, *, scope: str = "") -> bool:
         if state.nbytes > self.budget:
             self.rejected += 1
             return False
-        ns = self._ns(model_id, cartridge_id)
+        ns = self._ns(model_id, cartridge_id, scope)
         key = ns + (len(token_ids), prefix_hash(token_ids))
         with self._lock:
             if key in self._od:
@@ -119,14 +121,14 @@ class PrefixStateCache:
                 k, old = self._od.popitem(last=False)
                 self.bytes -= old.nbytes
                 self.evictions += 1
-                lens = self._lens.get(k[:3])
-                if lens is not None and not any(kk[:3] == k[:3] and kk[3] == k[3] for kk in self._od):
-                    lens.discard(k[3])
+                lens = self._lens.get(k[:-2])
+                if lens is not None and not any(kk[:-2] == k[:-2] and kk[-2] == k[-2] for kk in self._od):
+                    lens.discard(k[-2])
             return True
 
-    def get_longest(self, model_id: str, cartridge_id: str, token_ids: Sequence[int]) -> Optional[tuple[int, HybridState]]:
-        """Longest cached prefix of token_ids (exact boundary). -> (prefix_len, state) or None."""
-        ns = self._ns(model_id, cartridge_id)
+    def get_longest(self, model_id: str, cartridge_id: str, token_ids: Sequence[int], *, scope: str = "") -> Optional[tuple[int, HybridState]]:
+        """Longest cached prefix of token_ids (exact boundary) inside `scope`. -> (prefix_len, state) or None."""
+        ns = self._ns(model_id, cartridge_id, scope)
         with self._lock:
             for n in sorted((x for x in self._lens.get(ns, ()) if x <= len(token_ids)), reverse=True):
                 key = ns + (n, prefix_hash(token_ids[:n]))
@@ -137,6 +139,20 @@ class PrefixStateCache:
                     return n, st
             self.misses += 1
             return None
+
+    def fork(self, state: HybridState, n: int = 1, *, residency=None, context_len: Optional[int] = None) -> "ForkSet":
+        """n isolated children of `state` (see `fork_state`). With `residency` (an engram.residency.ResidencyManager)
+        the children's bytes are admitted first and refused fail-closed if they would not fit."""
+        if residency is not None and n * state.nbytes > self.budget:
+            raise ForkParityError("fork_over_budget", f"{n} children x {state.nbytes} B > cache budget {self.budget} B")
+        res = residency.admit(n, context_len if context_len is not None else max(1, state.n_tokens)) if residency else None
+        try:
+            kids = fork_state(state, n)
+        except BaseException:
+            if res is not None:
+                res.release()
+            raise
+        return ForkSet(state, kids, res)
 
     def stats(self) -> dict:
         with self._lock:
@@ -151,3 +167,89 @@ class PrefixStateCache:
                 "rejected_oversize": self.rejected,
                 "layout_sig": self.layout.signature(),
             }
+
+
+class ForkParityError(RuntimeError):
+    """A fork child's conv+KV digest differs from the parent's, or a child mutated the parent."""
+
+    def __init__(self, reason: str, detail: str = ""):
+        super().__init__(f"{reason}: {detail}" if detail else reason)
+        self.reason = reason
+
+
+def _feed(h, obj) -> None:
+    """Deterministic, type-tagged digest of backend-native state (dict/list/bytes/array-likes)."""
+    if isinstance(obj, dict):
+        h.update(b"d%d:" % len(obj))
+        for k in sorted(obj, key=repr):
+            h.update(repr(k).encode())
+            _feed(h, obj[k])
+    elif isinstance(obj, (list, tuple)):
+        h.update(b"l%d:" % len(obj))
+        for x in obj:
+            _feed(h, x)
+    elif isinstance(obj, (bytes, bytearray)):
+        h.update(b"b%d:" % len(obj))
+        h.update(bytes(obj))
+    elif hasattr(obj, "tobytes"):
+        h.update(b"a:" + repr(getattr(obj, "shape", ())).encode() + obj.tobytes())
+    elif hasattr(obj, "tolist"):
+        h.update(b"t:" + repr(obj.tolist()).encode())
+    else:
+        h.update(b"r:" + repr(obj).encode())
+
+
+def state_digest(state: HybridState) -> str:
+    """sha256 over (n_tokens, conv, kv). `meta` is excluded: it is bookkeeping, not model state."""
+    h = hashlib.sha256()
+    h.update(b"engram.hybrid_state.v1\x00%d\x00" % state.n_tokens)
+    _feed(h, state.conv)
+    _feed(h, state.kv)
+    return h.hexdigest()
+
+
+def fork_state(state: HybridState, n: int = 1) -> list:
+    """n deep-copied children. Verifies every child's digest equals the parent's (parity) and that the parent was
+    not touched. Children share no mutable storage with the parent or each other."""
+    if n < 1:
+        raise ValueError("n must be >= 1")
+    before = state_digest(state)
+    kids = [HybridState(state.n_tokens, state.nbytes, copy.deepcopy(state.conv), copy.deepcopy(state.kv), copy.deepcopy(state.meta))
+            for _ in range(n)]
+    for i, k in enumerate(kids):
+        if state_digest(k) != before:
+            raise ForkParityError("child_digest_mismatch", f"child {i}")
+    if state_digest(state) != before:
+        raise ForkParityError("parent_mutated", "during fork")
+    return kids
+
+
+@dataclass
+class ForkSet:
+    """Children of one parent. `verify()` proves isolation after the children were used; release frees residency."""
+
+    parent: HybridState
+    children: list
+    reservation: object = None
+    _parent_digest: str = ""
+
+    def __post_init__(self) -> None:
+        self._parent_digest = state_digest(self.parent)
+
+    def verify(self) -> None:
+        if state_digest(self.parent) != self._parent_digest:
+            raise ForkParityError("parent_mutated", "a child wrote through to the parent")
+
+    def release(self) -> None:
+        if self.reservation is not None:
+            self.reservation.release()
+
+    def __enter__(self) -> "ForkSet":
+        return self
+
+    def __exit__(self, *exc) -> None:
+        try:
+            if exc[0] is None:
+                self.verify()
+        finally:
+            self.release()

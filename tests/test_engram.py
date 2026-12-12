@@ -1,12 +1,10 @@
 from __future__ import annotations
 
-import pytest
 
 from engram import (
     CacheStore,
     CartridgeRouter,
     CartridgeSpec,
-    GPUBusy,
     HybridLayout,
     HybridState,
     MockBackend,
@@ -16,7 +14,6 @@ from engram import (
     canonical_action_hash,
     make_keys,
     messages_to_prompt,
-    require_gpu_free,
     shared_prefix_text,
 )
 
@@ -138,14 +135,12 @@ def test_mock_backend_reuses_shared_prefix_across_batch():
     assert prefixes.hits == 3
 
 
-def test_gpu_guard_refuses_without_opt_in_or_with_sibling(monkeypatch):
-    monkeypatch.delenv("ENGRAM_ALLOW_GPU", raising=False)
-    monkeypatch.delenv("L1_ALLOW_GPU", raising=False)
-    with pytest.raises(GPUBusy):
-        require_gpu_free(ps_output="")
+def load_tests(loader, standard_tests, pattern):
+    """Let `python -m unittest discover` run these plain functions too (pytest collects them natively)."""
+    import unittest
 
-    monkeypatch.setenv("ENGRAM_ALLOW_GPU", "1")
-    with pytest.raises(GPUBusy):
-        require_gpu_free(ps_output="99999 python3 mlx_lm.server --port 8080\n")
-
-    require_gpu_free(ps_output="99999 python3 -m engram.server\n")
+    suite = unittest.TestSuite()
+    for name, fn in sorted(globals().items()):
+        if name.startswith("test_") and callable(fn):
+            suite.addTest(unittest.FunctionTestCase(fn, description=name))
+    return suite

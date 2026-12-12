@@ -19,3 +19,4 @@ include = ["engram*"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+pythonpath = ["."]

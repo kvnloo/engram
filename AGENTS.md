@@ -10,6 +10,10 @@
   - `engram/gate_client.py`: `llm_gate` broker client (wire contract; `tests/support.py::MockGateBroker` is the executable reference)
   - `engram/types.py`, `engram/trace_sink.py`: Trace Zero receipts; z0id owns accounting, engram only reports
   - `engram/residency.py`, `engram/mlx/`: 18 GiB residency admission and the lease-gated MLX engine
+  - `engram/z0_contract.py`: frozen versioned JSON contract with z0intelligence (`PartitionKey`, request, receipt); imports nothing else from engram
+  - `engram/retirement.py`: deterministic 4-stage cascade (L1_A, L1_C, L1_D, L1_B); hard partition scope, estimates only
+  - `engram/scheduler.py`, `engram/mlx/{bdec,spec}_adapter.py`: lease-gated micro-batch scheduler (p99 <= 3.5 ms, 3 GiB KV cap); spec decode is opt-in per cohort and never for `code`
+  - `engram/octave_bridge.py`: optional `kvnloo/octave` target adapter (lazy import; `OCTAVE_REPO` or `PYTHONPATH`); simulation only, never touches a GPU
 - **Keep core pure Python stdlib** (no required third-party packages; `mlx` / `transformers` stay lazy, imported only inside `engram/mlx/` after a granted lease).
 - **Hygiene:** Never commit local machine paths, credentials, personal traces, or competition datasets.
 

@@ -24,17 +24,19 @@ class HybridStateLayout:
         return self.layout.signature()
 
     def conv_bytes(self) -> int:
-        n_conv = sum(1 for t in self.layout.layer_types if t == "conv")
-        return n_conv * (self.layout.conv_L_cache - 1) * self.layout.hidden_size * BF16  # sum b*(K-1)*D, b=1
+        lay = self.layout
+        n_conv = sum(1 for t in lay.layer_types if t == "conv" or t.startswith("conv+"))
+        conv_ch = lay.conv_width_channels if lay.conv_width_channels is not None else lay.hidden_size
+        return n_conv * (lay.conv_L_cache - 1) * conv_ch * lay.conv_dtype_bytes
 
     def kv_bytes(self, context_len: int) -> int:
         lay = self.layout
         per_tok = 2 * lay.num_kv_heads * lay.head_dim * BF16  # K and V: 2*Hkv*Dhead per token per layer
         total = 0
         for t in lay.layer_types:
-            if t == "full_attention":
+            if t in ("full_attention", "conv+full_attention"):
                 total += per_tok * context_len
-            elif t == "sliding_attention":
+            elif t in ("sliding_attention", "conv+sliding_attention"):
                 total += per_tok * min(context_len, lay.sliding_window)  # L_eff = min(L, window)
         return total
 

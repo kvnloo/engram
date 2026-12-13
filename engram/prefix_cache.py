@@ -35,16 +35,65 @@ class HybridLayout:
     head_dim: int = 128
     sliding_window: int = 256
     conv_L_cache: int = 7
+    conv_dtype_bytes: int = BF16
+    conv_width_channels: Optional[int] = None
 
     @classmethod
     def from_config(cls, cfg: dict) -> "HybridLayout":
+        tc = cfg.get("text_config") if isinstance(cfg.get("text_config"), dict) else cfg
+        if str(tc.get("model_type", "")).startswith("inkling2") or (
+            "layer_types" not in tc and "local_layer_ids" in tc
+        ):
+            return cls.from_inkling2_config(cfg)
         return cls(
-            cfg["hidden_size"],
-            tuple(cfg["layer_types"]),
-            cfg["num_key_value_heads"],
-            cfg["head_dim"],
-            cfg["sliding_window"],
-            cfg["conv_L_cache"],
+            tc["hidden_size"],
+            tuple(tc["layer_types"]),
+            tc["num_key_value_heads"],
+            tc["head_dim"],
+            tc["sliding_window"],
+            tc["conv_L_cache"],
+        )
+
+    @classmethod
+    def from_inkling2_config(cls, cfg: dict) -> "HybridLayout":
+        """Build visit-level HybridLayout from Thinking Machines Inkling-2 config.json (or text_config).
+
+        Unrolls ``loop_config`` (``core_start``, ``core_end``, ``num_passes``) over ``num_hidden_layers``
+        so each visit tracks BOTH its 4 fp32 ShortConv rolling states ``(kv, kv, hidden, hidden)`` and
+        its sliding or full attention KV cache.
+        """
+        tc = cfg.get("text_config") if isinstance(cfg.get("text_config"), dict) else cfg
+        n_layers = int(tc["num_hidden_layers"])
+        hidden = int(tc["hidden_size"])
+        n_kv = int(tc["num_key_value_heads"])
+        head_dim = int(tc["head_dim"])
+        sliding = int(tc.get("sliding_window_size") or tc.get("sliding_window") or 1024)
+        local_ids = {int(i) for i in tc.get("local_layer_ids") or ()}
+        loop = tc.get("loop_config") or {}
+        if loop and int(loop.get("num_passes", 1)) > 1:
+            cs = int(loop["core_start"])
+            ce = int(loop["core_end"])
+            passes = int(loop["num_passes"])
+            if not (0 <= cs <= ce <= n_layers):
+                raise ValueError(f"invalid loop_config bounds ({cs}, {ce}) for {n_layers} layers")
+            visits = list(range(cs)) + list(range(cs, ce)) * passes + list(range(ce, n_layers))
+        else:
+            visits = list(range(n_layers))
+        layer_types = tuple(
+            "conv+sliding_attention" if idx in local_ids else "conv+full_attention"
+            for idx in visits
+        )
+        conv_l = int(tc.get("conv_L_cache") or tc.get("conv_kernel_size") or 4)
+        conv_channels = 2 * (n_kv * head_dim) + 2 * hidden
+        return cls(
+            hidden_size=hidden,
+            layer_types=layer_types,
+            num_kv_heads=n_kv,
+            head_dim=head_dim,
+            sliding_window=sliding,
+            conv_L_cache=conv_l,
+            conv_dtype_bytes=4,
+            conv_width_channels=conv_channels,
         )
 
     @classmethod
@@ -53,15 +102,18 @@ class HybridLayout:
             return cls.from_config(json.load(f))
 
     def signature(self) -> str:
-        return hashlib.sha256(
-            json.dumps(
-                [self.hidden_size, self.layer_types, self.num_kv_heads, self.head_dim, self.sliding_window, self.conv_L_cache]
-            ).encode()
-        ).hexdigest()[:16]
+        payload = [
+            self.hidden_size, self.layer_types, self.num_kv_heads,
+            self.head_dim, self.sliding_window, self.conv_L_cache,
+        ]
+        if self.conv_dtype_bytes != BF16 or self.conv_width_channels is not None:
+            payload.extend([self.conv_dtype_bytes, self.conv_width_channels])
+        return hashlib.sha256(json.dumps(payload).encode()).hexdigest()[:16]
 
     def state_bytes(self, n_tokens: int, batch: int = 1) -> int:
-        """bf16 bytes of a snapshot after prefilling n_tokens (trimmed, not the preallocated maxT buffer)."""
-        conv = (self.conv_L_cache - 1) * self.hidden_size * BF16
+        """Bytes of a snapshot after prefilling n_tokens (trimmed, not the preallocated maxT buffer)."""
+        conv_ch = self.conv_width_channels if self.conv_width_channels is not None else self.hidden_size
+        conv = (self.conv_L_cache - 1) * conv_ch * self.conv_dtype_bytes
         per_tok = 2 * self.num_kv_heads * self.head_dim * BF16  # K and V
         total = 0
         for t in self.layer_types:
@@ -69,9 +121,27 @@ class HybridLayout:
                 total += conv
             elif t == "sliding_attention":
                 total += per_tok * min(n_tokens, self.sliding_window)
+            elif t == "conv+sliding_attention":
+                total += conv + per_tok * min(n_tokens, self.sliding_window)
+            elif t == "conv+full_attention":
+                total += conv + per_tok * n_tokens
             else:
                 total += per_tok * n_tokens
         return total * batch
+
+
+INKLING2_MINI_LAYOUT = HybridLayout.from_inkling2_config(
+    {
+        "model_type": "inkling2_loop_text",
+        "hidden_size": 2304,
+        "num_hidden_layers": 24,
+        "num_key_value_heads": 8,
+        "head_dim": 128,
+        "sliding_window_size": 1024,
+        "local_layer_ids": [0, 1, 2, 3, 4, 6, 7, 8, 9, 10, 12, 13, 14, 15, 16, 18, 19, 20, 21, 22],
+        "loop_config": {"core_start": 6, "core_end": 18, "num_passes": 3},
+    }
+)
 
 
 @dataclass

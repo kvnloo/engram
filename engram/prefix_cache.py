@@ -20,6 +20,7 @@ from typing import Optional, Sequence
 
 GiB = 1024 ** 3
 BF16 = 2
+STOCK_LOOP_PASSES = 3  # stock Inkling-2-Mini K=3 (48 visits); its signature carries no loop tag (backward compatible)
 
 
 @dataclass(frozen=True)
@@ -37,6 +38,13 @@ class HybridLayout:
     conv_L_cache: int = 7
     conv_dtype_bytes: int = BF16
     conv_width_channels: Optional[int] = None
+    # Looped models (Inkling-2): the unrolled visit count depends on K, so K and the gear are part of cache identity.
+    loop_num_passes: Optional[int] = None
+    loop_gear: Optional[str] = None
+
+    @property
+    def total_visits(self) -> int:
+        return len(self.layer_types)
 
     @classmethod
     def from_config(cls, cfg: dict) -> "HybridLayout":
@@ -55,12 +63,18 @@ class HybridLayout:
         )
 
     @classmethod
-    def from_inkling2_config(cls, cfg: dict) -> "HybridLayout":
+    def from_inkling2_config(
+        cls, cfg: dict, *, loop_num_passes: Optional[int] = None, loop_gear: Optional[str] = None
+    ) -> "HybridLayout":
         """Build visit-level HybridLayout from Thinking Machines Inkling-2 config.json (or text_config).
 
         Unrolls ``loop_config`` (``core_start``, ``core_end``, ``num_passes``) over ``num_hidden_layers``
         so each visit tracks BOTH its 4 fp32 ShortConv rolling states ``(kv, kv, hidden, hidden)`` and
         its sliding or full attention KV cache.
+
+        ``loop_num_passes`` / ``loop_gear`` override the config's ``num_passes`` / ``gear`` (e.g. K=6 Adaptive-Harmonic,
+        varloop K=1..5). They are recorded on the layout and folded into ``signature()`` so prefix caches built at
+        different loop depths can never collide (48 visits at K=3 vs 84 at K=6).
         """
         tc = cfg.get("text_config") if isinstance(cfg.get("text_config"), dict) else cfg
         n_layers = int(tc["num_hidden_layers"])
@@ -70,10 +84,16 @@ class HybridLayout:
         sliding = int(tc.get("sliding_window_size") or tc.get("sliding_window") or 1024)
         local_ids = {int(i) for i in tc.get("local_layer_ids") or ()}
         loop = tc.get("loop_config") or {}
-        if loop and int(loop.get("num_passes", 1)) > 1:
+        passes = loop_num_passes if loop_num_passes is not None else (
+            int(loop["num_passes"]) if loop and "num_passes" in loop else None
+        )
+        if passes is not None and passes < 1:
+            raise ValueError(f"loop num_passes must be >= 1, got {passes}")
+        gear = loop_gear if loop_gear is not None else (loop.get("gear") or loop.get("loop_gear") or None)
+        gear = str(gear) if gear is not None else None
+        if loop and passes is not None and passes > 1:
             cs = int(loop["core_start"])
             ce = int(loop["core_end"])
-            passes = int(loop["num_passes"])
             if not (0 <= cs <= ce <= n_layers):
                 raise ValueError(f"invalid loop_config bounds ({cs}, {ce}) for {n_layers} layers")
             visits = list(range(cs)) + list(range(cs, ce)) * passes + list(range(ce, n_layers))
@@ -94,6 +114,8 @@ class HybridLayout:
             conv_L_cache=conv_l,
             conv_dtype_bytes=4,
             conv_width_channels=conv_channels,
+            loop_num_passes=passes,
+            loop_gear=gear,
         )
 
     @classmethod
@@ -108,6 +130,8 @@ class HybridLayout:
         ]
         if self.conv_dtype_bytes != BF16 or self.conv_width_channels is not None:
             payload.extend([self.conv_dtype_bytes, self.conv_width_channels])
+        if self.loop_gear is not None or self.loop_num_passes not in (None, STOCK_LOOP_PASSES):
+            payload.append(["loop", self.loop_num_passes, self.loop_gear, self.total_visits])
         return hashlib.sha256(json.dumps(payload).encode()).hexdigest()[:16]
 
     def state_bytes(self, n_tokens: int, batch: int = 1) -> int:

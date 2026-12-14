@@ -116,5 +116,75 @@ class Inkling2LayoutTests(unittest.TestCase):
         self.assertEqual(mgr.reserved_bytes, 0)
 
 
+MINI_CFG = {
+    "model_type": "inkling2_loop_text",
+    "hidden_size": 2304,
+    "num_hidden_layers": 24,
+    "num_key_value_heads": 8,
+    "head_dim": 128,
+    "sliding_window_size": 1024,
+    "local_layer_ids": [0, 1, 2, 3, 4, 6, 7, 8, 9, 10, 12, 13, 14, 15, 16, 18, 19, 20, 21, 22],
+    "loop_config": {"core_start": 6, "core_end": 18, "num_passes": 3},
+}
+
+
+class Inkling2LoopIdentityTests(unittest.TestCase):
+    """Prefix caches from different loop depths must never collide (Rapid-MLX#6179: 'got 84 slots, expected 48')."""
+
+    def _layout(self, k, gear=None):
+        return HybridLayout.from_inkling2_config(MINI_CFG, loop_num_passes=k, loop_gear=gear)
+
+    def test_distinct_loop_depths_have_distinct_layouts_and_signatures(self):
+        stock = self._layout(3)
+        k6 = self._layout(6, "adaptive-harmonic")
+        var = {k: self._layout(k, "varloop") for k in (1, 2, 5)}
+        self.assertEqual(stock.total_visits, 48)
+        self.assertEqual(k6.total_visits, 84)
+        self.assertEqual({k: v.total_visits for k, v in var.items()}, {1: 24, 2: 36, 5: 72})
+        layouts = [stock, k6, *var.values()]
+        self.assertEqual(len({l.signature() for l in layouts}), len(layouts))
+        self.assertEqual(len({l.state_bytes(4096) for l in layouts}), len(layouts))
+
+    def test_same_visit_count_different_gear_or_k_do_not_collide(self):
+        # K=1 looped (varloop) has the same 24 visits as a plain non-looped config: gear/K still separates them.
+        plain = HybridLayout.from_inkling2_config({k: v for k, v in MINI_CFG.items() if k != "loop_config"})
+        k1 = self._layout(1, "varloop")
+        self.assertEqual(plain.layer_types, k1.layer_types)
+        self.assertNotEqual(plain.signature(), k1.signature())
+        self.assertNotEqual(self._layout(6, "adaptive-harmonic").signature(), self._layout(6, "other").signature())
+        self.assertNotEqual(self._layout(6).signature(), self._layout(6, "adaptive-harmonic").signature())
+
+    def test_prefix_cache_never_serves_across_loop_depths(self):
+        ids = list(range(32))
+        caches = {k: PrefixStateCache(self._layout(k, g), budget_bytes=2 * GiB) for k, g in ((3, None), (6, "adaptive-harmonic"))}
+        # even if two depths shared one backing store key space, namespaces differ
+        ns = {k: c._ns("inkling2-mini", "default") for k, c in caches.items()}
+        self.assertNotEqual(ns[3], ns[6])
+        snap = HybridState(32, caches[3].layout.state_bytes(32))
+        self.assertTrue(caches[3].put("inkling2-mini", "default", ids, snap))
+        self.assertIsNotNone(caches[3].get_longest("inkling2-mini", "default", ids))
+        self.assertIsNone(caches[6].get_longest("inkling2-mini", "default", ids))
+        self.assertNotEqual(caches[3].stats()["layout_sig"], caches[6].stats()["layout_sig"])
+
+    def test_stock_k3_unchanged(self):
+        self.assertEqual(INKLING2_MINI_LAYOUT.total_visits, 48)
+        self.assertEqual(INKLING2_MINI_LAYOUT.loop_num_passes, 3)
+        self.assertIsNone(INKLING2_MINI_LAYOUT.loop_gear)
+        self.assertEqual(self._layout(3), INKLING2_MINI_LAYOUT)
+        self.assertEqual(HybridLayout.from_inkling2_config(MINI_CFG).signature(), INKLING2_MINI_LAYOUT.signature())
+        # signature payload of stock K=3 carries no loop tag, so previously persisted caches stay valid
+        legacy = HybridLayout(
+            INKLING2_MINI_LAYOUT.hidden_size, INKLING2_MINI_LAYOUT.layer_types, 8, 128, 1024, 4, 4, 6656
+        )
+        self.assertEqual(legacy.signature(), INKLING2_MINI_LAYOUT.signature())
+
+    def test_gear_and_passes_read_from_loop_config_and_validated(self):
+        cfg = dict(MINI_CFG, loop_config={"core_start": 6, "core_end": 18, "num_passes": 6, "gear": "adaptive-harmonic"})
+        lay = HybridLayout.from_config(cfg)
+        self.assertEqual((lay.loop_num_passes, lay.loop_gear, lay.total_visits), (6, "adaptive-harmonic", 84))
+        with self.assertRaises(ValueError):
+            self._layout(0)
+
+
 if __name__ == "__main__":
     unittest.main()

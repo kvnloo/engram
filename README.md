@@ -12,6 +12,7 @@ Shared L1 response, hybrid prefix-state, verified-outcome, and cartridge-routed 
 | **L1-B** | `engram/prefix_cache.py` | Exact-boundary `HybridState` snapshots (`ShortConv` rolling `[B, K-1, D]` state + sliding/full attention KV, byte-budgeted LRU) | Exact token-boundary hashing: conv rolling states cannot be sliced shorter, so append-only prefixes unlock zero-prefill batched rollouts. |
 | **L1-C** | `engram/verified_store.py` | Shared verifier-certified **`champions`** (winning outputs/trajectories + distillation export) and **`graveyard`** (failed `(tool, args)` / dead candidate hashes) | Parallel `B=8..64` rollouts never repeat verified-dead calls and continuously harvest clean verified trajectories. |
 | **L1-D** | `engram/cartridge_router.py` | Fail-closed `CartridgeRouter` mapping requests to `(cartridge_id, verifier_suite, ple_enabled)` | Defaults closed to `base` (`ple_enabled=False`) on ambiguity so specialist PLE cartridges never bleed into off-domain tasks. |
+| **L1-D** (Weight-KB) | `engram/weight_kb/`, `engram/mlx/weight_kb.py` | Pure-stdlib `weight_kb/v1` registry (bf16 safetensors LoRA atoms, SHA-256 fail-closed, atomic add/swap/compose/revoke/consolidate) + hybrid BM25 router that abstains and never selects superseded atoms | Hot-swap and exact zero-buffer revocation of knowledge atoms with no trunk changes; the MLX adapter imports `mlx` only after a granted lease (`LFM3_MLX_DIR` or an explicit arg locates `lfm3_mlx`). |
 
 Also included:
 - `engram/backends.py`: `Backend` protocol, deterministic `MockBackend` (CPU-only tests), and `VoltronMLXBackend` adapter (loaded strictly behind `ENGRAM_MLX_SRC` / `VOLTRON_MLX_SRC` and `gpu_guard`).
@@ -19,12 +20,13 @@ Also included:
 - `engram/gate_client.py`: AF_UNIX JSON-line client for home's `llm_gate` broker (acquire/renew/release/revoke/status/ping). Fails closed on a missing socket, unreachable broker, malformed reply, `req_id` mismatch, non-`grant` verdict, batch lease outside tier `ADMIT`, or `MLX_DSPARK_FORCE_SMALL_M`.
 - `engram/types.py` + `engram/trace_sink.py`: Trace Zero receipts (`engram.trace.v1`): frozen `TraceEvent`/`TraceBundle`, hash-chained JSONL with an atomic finalize marker. engram only reports; z0id ingests and does the accounting.
 - `engram/residency.py`: 18 GiB `M_total` admission (`StateLayoutManifest`, `ResidencyManager`); refuses a batch whose KV+conv state does not fit.
-- `engram/mlx/`: `MLXEngine` (residency -> lease -> lazy runtime -> prefix lookup -> quantum-bounded decode that re-validates the lease), `HybridStateLayout`, and `DecAdapter` for voltron_mlx_fast's compiled `Dec`. `mlx` is imported lazily inside this package only.
+- `engram/mlx/`: `MLXEngine` (residency -> lease -> lazy runtime -> prefix lookup -> quantum-bounded decode that re-validates the lease), `HybridStateLayout` (including `lfm3_v13_layout()` for PLE-free LFM3), `DecAdapter`, and `Lfm3DecAdapter` / `Lfm3BDecAdapter` delegating lazily to standalone `kvnloo/lfm3-mlx`. `mlx` is never imported at module level.
+- `engram/govern/`: pure-stdlib, zero-leakage deterministic inference governance (`gatecheck` deliverable floor + monotone `Snapshot`, `verify_gate` sandboxed public-example execution, `tool_guard` runtime failure classifier + zero-token autofixes, and `repair_loop` bounded repair wired to `L1-C` `VerifiedMemoryStore` champions + graveyard).
 
 ## Boundary (`z0` Layer `L2S`)
 
-- **Owns:** Local L1 response caching (`L1-A`), hybrid conv/KV prefix state caching (`L1-B`), shared verified champion/graveyard memory (`L1-C`), fail-closed cartridge/check routing (`L1-D`), and backend adapters.
-- **Not here:** Public literature retrieval (`stoa`), personal policy/context resolution (`z0intelligence`), user corrections memory (`glide`), machine launchd/GPU arbitration daemon (`home`), or benchmark/competition datasets (strictly dataset-free).
+- **Owns:** Local L1 response caching (`L1-A`), hybrid conv/KV prefix state caching (`L1-B`), shared verified champion/graveyard memory (`L1-C`), fail-closed cartridge/check routing (`L1-D`), generic inference governance (`engram/govern/`), and lease-gated runtime adapters (`engram/mlx/`).
+- **Not here:** Model-specific MLX/Metal 4 kernels (`kvnloo/lfm3-mlx`), multi-timescale search (`kvnloo/octave`), public literature retrieval (`stoa`), personal policy/context resolution (`z0intelligence`), user corrections memory (`glide`), machine launchd/GPU arbitration daemon (`home`), or benchmark/competition datasets, traces, and cloud runners (`z0-hillclimb` / `z0evals`).
 
 ## Quickstart
 

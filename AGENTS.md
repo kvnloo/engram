@@ -6,16 +6,19 @@
   - `L1-B` (`engram/prefix_cache.py`): exact-boundary hybrid ShortConv + KV prefix state cache
   - `L1-C` (`engram/verified_store.py`): shared verified champions + failed-call graveyard
   - `L1-D` (`engram/cartridge_router.py`): fail-closed `(cartridge_id, verifier_suite, ple_enabled)` routing
+  - `L1-D` Weight-KB (`engram/weight_kb/`, `engram/mlx/weight_kb.py`): pure-stdlib `weight_kb/v1` atom registry + router; the MLX hot-swap/revocation adapter stays lazy and lease-gated
   - `engram/backends.py` & `engram/gpu_guard.py`: backend adapters + broker-lease GPU guard
   - `engram/gate_client.py`: `llm_gate` broker client (wire contract; `tests/support.py::MockGateBroker` is the executable reference)
   - `engram/types.py`, `engram/trace_sink.py`: Trace Zero receipts; z0id owns accounting, engram only reports
-  - `engram/residency.py`, `engram/mlx/`: 18 GiB residency admission and the lease-gated MLX engine
+  - `engram/residency.py`, `engram/mlx/`: 18 GiB residency admission and the lease-gated MLX engine (delegates PLE-free LFM3 kernels lazily to standalone `kvnloo/lfm3-mlx` via `Lfm3DecAdapter` / `Lfm3BDecAdapter`)
+  - `engram/govern/`: pure-stdlib, dataset-free deterministic inference governance (`gatecheck`, `verify_gate`, `tool_guard`, `repair_loop`) wired to `L1-C` `VerifiedMemoryStore` (champions + graveyard)
   - `engram/z0_contract.py`: frozen versioned JSON contract with z0intelligence (`PartitionKey`, request, receipt); imports nothing else from engram
   - `engram/retirement.py`: deterministic 4-stage cascade (L1_A, L1_C, L1_D, L1_B); hard partition scope, estimates only
-  - `engram/scheduler.py`, `engram/mlx/{bdec,spec}_adapter.py`: lease-gated micro-batch scheduler (p99 <= 3.5 ms, 3 GiB KV cap); spec decode is opt-in per cohort and never for `code`
+  - `engram/scheduler.py`, `engram/mlx/{bdec,spec,lfm3}_adapter.py`: lease-gated micro-batch scheduler (p99 <= 3.5 ms, 3 GiB KV cap); spec decode is opt-in per cohort and never for `code`
   - `engram/octave_bridge.py`: optional `kvnloo/octave` target adapter (lazy import; `OCTAVE_REPO` or `PYTHONPATH`); simulation only, never touches a GPU
-- **Keep core pure Python stdlib** (no required third-party packages; `mlx` / `transformers` stay lazy, imported only inside `engram/mlx/` after a granted lease).
-- **Hygiene:** Never commit local machine paths, credentials, personal traces, or competition datasets.
+- **Not here:** Model-specific MLX/Metal 4 kernels (`kvnloo/lfm3-mlx`), multi-timescale optimization loops (`kvnloo/octave`), evaluation datasets, raw traces, or cloud runners (`kvnloo/z0-hillclimb` / `kvnloo/z0evals`), model weights, personal policy (`kvnloo/z0intelligence`), or machine daemons (`kvnloo/home`).
+- **Keep core pure Python stdlib** (no required third-party packages; `mlx` / `lfm3_mlx` / `transformers` stay lazy, imported only inside `engram/mlx/` after a granted lease).
+- **Hygiene:** Never commit local machine paths, credentials, personal traces, or competition datasets. `tests/test_hygiene.py` must stay green.
 
 ## Verification
 ```bash

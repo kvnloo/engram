@@ -68,3 +68,25 @@ def fork(snap: Snapshot, n: int = 1) -> list[Snapshot]:
     if n < 1:
         raise ValueError("n must be >= 1")
     return [Snapshot(snap.n_tokens, snap.nbytes, snap.next_token, copy.deepcopy(snap.payload), snap.layout_sig) for _ in range(n)]
+
+
+LFM3_V13_LAYER_TYPES: tuple[str, ...] = (
+    "conv", "conv", "full_attention", "conv", "sliding_attention", "conv",
+    "full_attention", "conv", "sliding_attention", "conv", "full_attention", "conv",
+    "sliding_attention", "conv", "full_attention", "conv", "sliding_attention", "conv",
+    "full_attention", "conv", "sliding_attention", "conv", "full_attention", "conv",
+)
+
+
+def lfm3_v13_layout() -> HybridStateLayout:
+    """PLE-free 24-layer LFM3 hybrid layout (13 ShortConv k=7, 5 sliding w=256, 6 full attn)."""
+    return HybridStateLayout(
+        HybridLayout(
+            layer_types=LFM3_V13_LAYER_TYPES,
+            conv_L_cache=7,
+            hidden_size=2048,
+            num_kv_heads=4,
+            head_dim=128,
+            sliding_window=256,
+        )
+    )

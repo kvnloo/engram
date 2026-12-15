@@ -6,17 +6,19 @@ Hybrid state invariants (e.g., LFM3 / Voltron / LFM2):
   * conv state is a *rolling* summary: it is only valid at the exact token position it was captured at, so a
     prefix snapshot can be reused ONLY when the new prompt starts with exactly that prefix (keyed by exact
     token-id hash; KV could be sliced shorter, conv state cannot).
-Eviction is LRU against a byte budget (default 2.0 GiB).
+Eviction is LRU against a byte budget (default 2.0 GiB); opt-in FlashStates/EvolvingInfra policies are below.
 """
 from __future__ import annotations
 
 import copy
 import hashlib
 import json
+import math
 import threading
+import time
 from collections import OrderedDict
 from dataclasses import dataclass, field
-from typing import Optional, Sequence
+from typing import Callable, Optional, Sequence
 
 GiB = 1024 ** 3
 BF16 = 2
@@ -184,41 +186,246 @@ def prefix_hash(token_ids: Sequence[int]) -> str:
     return h.hexdigest()
 
 
+@dataclass(frozen=True)
+class PrefillCostModel:
+    """Seconds to prefill tokens (a, b] given the state at `a` (FlashStates `hybrid_checkpoint/cost.py`):
+    linear term + attention-quadratic term. Defaults are the FlashStates fit; re-fit per hardware."""
+    per_token: float = 1.862e-5
+    per_token_per_100k: float = 3.33e-6
+
+    def __post_init__(self) -> None:
+        for name in ("per_token", "per_token_per_100k"):
+            v = getattr(self, name)
+            if isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(v) or v < 0:
+                raise ValueError(f"{name} must be a finite number >= 0, got {v!r}")
+
+    def seconds(self, a: int, b: int) -> float:
+        if b <= a:
+            return 0.0
+        return (b - a) * self.per_token + self.per_token_per_100k * (b * b - a * a) / 2e5
+
+
+_DEAD, _INNER, _LEAF = 0, 1, 2  # eviction tiers: lowest evicted first
+
+
+class _Meta:
+    """Per-entry lineage/eviction bookkeeping (not model state)."""
+    __slots__ = ("n", "parent", "children", "session_id", "shared", "last_used", "dead", "stamp", "seq")
+
+    def __init__(self, n: int, parent: Optional[tuple], session_id: Optional[str], now: float, stamp: float, seq: int):
+        self.n, self.parent, self.children = n, parent, set()
+        self.session_id, self.shared = session_id, False
+        self.last_used, self.dead, self.stamp, self.seq = now, False, stamp, seq
+
+
 class PrefixStateCache:
-    def __init__(self, layout: Optional[HybridLayout] = None, budget_bytes: int = int(2.0 * GiB)):
+    """Exact-boundary prefix state cache, byte-budgeted. Defaults (`eviction="lru"`, `leaf_last=False`,
+    `frontier_checkpoint=True`) are the original plain LRU.
+
+    FlashStates-style options (all fail closed; scopes never share entries, bytes never exceed the budget):
+      * `frontier_checkpoint=False` refuses states at token counts that are not a multiple of `block_size`.
+      * `eviction="gds"` evicts the lowest `stamp + gain/size` (unit Greedy-Dual-Size): `gain` is the prefill time the
+        entry saves over its deepest live cached ancestor, `size` its KiB. Inflation clock `L` rises on evictions of
+        leaf-tier entries only (never dead/inner ones).
+      * `leaf_last=True` evicts dead, then inner (non-branch interior / idle leaf) entries, then active leaves and
+        shared branch points.
+      * EvolvingInfra agent hooks: `session_id` ownership, `mark_dead`, `evict_session`, `on_compaction`.
+    """
+
+    def __init__(self, layout: Optional[HybridLayout] = None, budget_bytes: int = int(2.0 * GiB), *,
+                 eviction: str = "lru", cost_model: Optional[PrefillCostModel] = None, leaf_last: bool = False,
+                 leaf_idle_seconds: float = 60.0, frontier_checkpoint: bool = True, block_size: int = 64,
+                 clock: Optional[Callable[[], float]] = None):
+        if eviction not in ("lru", "gds"):
+            raise ValueError(f"eviction must be 'lru' or 'gds', got {eviction!r}")
+        if not isinstance(block_size, int) or isinstance(block_size, bool) or block_size < 1:
+            raise ValueError("block_size must be an int >= 1")
+        if not isinstance(leaf_idle_seconds, (int, float)) or not math.isfinite(leaf_idle_seconds) or leaf_idle_seconds < 0:
+            raise ValueError("leaf_idle_seconds must be finite and >= 0")
+        if budget_bytes < 0:
+            raise ValueError("budget_bytes must be >= 0")
         self.layout = layout or HybridLayout()
         self.budget = budget_bytes
+        self.eviction, self.leaf_last, self.frontier_checkpoint = eviction, bool(leaf_last), bool(frontier_checkpoint)
+        self.leaf_idle_seconds, self.block_size = float(leaf_idle_seconds), block_size
+        self.cost_model = cost_model or PrefillCostModel()
+        self._clock = clock or time.monotonic
         self._od: "OrderedDict[tuple, HybridState]" = OrderedDict()
+        self._meta: dict[tuple, _Meta] = {}
         self._lens: dict[tuple, set[int]] = {}  # namespace -> registered prefix lengths
+        self._len_count: dict[tuple, int] = {}  # (namespace, length) -> live entries
         self._lock = threading.RLock()
+        self._seq = 0
+        self._L = 0.0  # GDS inflation clock
         self.bytes = 0
         self.hits = self.misses = self.evictions = self.rejected = 0
+        self.dead_evictions = self.inner_evictions = self.leaf_evictions = 0
+        self.compaction_evictions = self.session_evictions = self.unaligned_skipped = 0
 
     def _ns(self, model_id: str, cartridge_id: str, scope: str = "") -> tuple:
         # layout signature in the key: a snapshot from another layer plan can never alias. `scope` is the opaque
         # policy/privacy partition (engram.z0_contract.PartitionKey.scope); distinct scopes never share entries.
         return (model_id, cartridge_id, self.layout.signature(), scope)
 
-    def put(self, model_id: str, cartridge_id: str, token_ids: Sequence[int], state: HybridState, *, scope: str = "") -> bool:
+    # ------------------------------------------------------------------ internals
+    def _next_seq(self) -> int:
+        self._seq += 1
+        return self._seq
+
+    def _live_children(self, m: _Meta) -> list:
+        return [c for c in m.children if c in self._meta and not self._meta[c].dead]
+
+    def _fallback_tokens(self, m: _Meta) -> int:
+        p = m.parent
+        while p is not None:
+            pm = self._meta.get(p)
+            if pm is None:
+                return 0
+            if not pm.dead:
+                return pm.n
+            p = pm.parent
+        return 0
+
+    def _tier(self, m: _Meta, now: float) -> int:
+        if m.dead:
+            return _DEAD
+        live = len(self._live_children(m))
+        if live == 1 or (live == 0 and (now - m.last_used) > self.leaf_idle_seconds):
+            return _INNER
+        return _LEAF
+
+    def _gds_score(self, key: tuple, m: _Meta) -> float:
+        n = m.n
+        fb = self._fallback_tokens(m)
+        gain = 0.0 if (m.dead or n <= fb) else self.cost_model.seconds(fb, n)
+        size = max(1.0, self._od[key].nbytes / 1024.0)
+        return m.stamp + gain / size
+
+    def _victim(self) -> tuple:
+        if self.eviction == "lru" and not self.leaf_last:
+            return next(iter(self._od))
+        now = self._clock()
+        best, best_k = None, None
+        for pos, key in enumerate(self._od):
+            m = self._meta[key]
+            tier = self._tier(m, now) if self.leaf_last else (_DEAD if m.dead else _LEAF)
+            if self.eviction == "gds":
+                rank = (tier, self._gds_score(key, m), m.seq)
+            else:
+                rank = (tier, pos)
+            if best is None or rank < best:
+                best, best_k = rank, key
+        return best_k
+
+    def _remove(self, key: tuple) -> _Meta:
+        st = self._od.pop(key)
+        m = self._meta.pop(key)
+        self.bytes -= st.nbytes
+        ns, n = key[:-2], key[-2]
+        c = self._len_count.get((ns, n), 0) - 1
+        if c <= 0:
+            self._len_count.pop((ns, n), None)
+            lens = self._lens.get(ns)
+            if lens is not None:
+                lens.discard(n)
+        else:
+            self._len_count[(ns, n)] = c
+        pm = self._meta.get(m.parent) if m.parent is not None else None
+        if pm is not None:
+            pm.children.discard(key)
+        for ck in m.children:  # surviving children inherit the evicted entry's ancestor
+            cm = self._meta.get(ck)
+            if cm is None:
+                continue
+            cm.parent = m.parent if pm is not None else None
+            if pm is not None:
+                pm.children.add(ck)
+        return m
+
+    def _evict_one(self) -> None:
+        key = self._victim()
+        m = self._meta[key]
+        now = self._clock()
+        tier = self._tier(m, now) if self.leaf_last else (_DEAD if m.dead else _LEAF)
+        score = self._gds_score(key, m) if self.eviction == "gds" else 0.0
+        self._remove(key)
+        self.evictions += 1
+        if tier == _DEAD:
+            self.dead_evictions += 1
+        elif tier == _INNER:
+            self.inner_evictions += 1
+        else:
+            self.leaf_evictions += 1
+            if self.eviction == "gds":
+                self._L = max(self._L, score)
+
+    def _session_victims(self, ns_ok: Callable[[tuple], bool], session_id: str, keep: Optional[Sequence[int]]) -> list:
+        cand = {k for k, m in self._meta.items()
+                if ns_ok(k) and m.session_id == session_id and not m.shared}
+        if keep is not None:
+            klen = len(keep)
+            cand = {k for k in cand if not (self._meta[k].n <= klen and k[-1] == prefix_hash(keep[:self._meta[k].n]))}
+        changed = True
+        while changed:  # an entry that is an ancestor of a surviving live entry is a shared branch point: keep it
+            changed = False
+            for k in list(cand):
+                if any(c not in cand for c in self._live_children(self._meta[k])):
+                    cand.discard(k)
+                    changed = True
+        return sorted(cand, key=lambda k: -self._meta[k].n)
+
+    def _retire(self, keys: list, immediate: bool, counter: str) -> int:
+        for k in keys:
+            if immediate:
+                self._remove(k)
+                setattr(self, counter, getattr(self, counter) + 1)
+            else:
+                self._meta[k].dead = True
+        return len(keys)
+
+    # ------------------------------------------------------------------ public API
+    def put(self, model_id: str, cartridge_id: str, token_ids: Sequence[int], state: HybridState, *, scope: str = "",
+            session_id: Optional[str] = None) -> bool:
+        n = len(token_ids)
+        if not self.frontier_checkpoint and n > 0 and n % self.block_size != 0:
+            self.unaligned_skipped += 1
+            return False
         if state.nbytes > self.budget:
             self.rejected += 1
             return False
         ns = self._ns(model_id, cartridge_id, scope)
-        key = ns + (len(token_ids), prefix_hash(token_ids))
+        key = ns + (n, prefix_hash(token_ids))
         with self._lock:
-            if key in self._od:
+            now = self._clock()
+            old = self._meta.get(key)
+            if old is not None:
                 self.bytes -= self._od.pop(key).nbytes
+                m = old
+                if session_id is not None:
+                    if m.session_id is None:
+                        m.session_id = session_id
+                    elif m.session_id != session_id:
+                        m.shared = True
+                m.dead = False
+            else:
+                parent = None
+                for ln in sorted((x for x in self._lens.get(ns, ()) if x < n), reverse=True):
+                    pk = ns + (ln, prefix_hash(token_ids[:ln]))
+                    if pk in self._od:
+                        parent = pk
+                        break
+                m = _Meta(n, parent, session_id, now, self._L, self._next_seq())
+                self._meta[key] = m
+                if parent is not None:
+                    self._meta[parent].children.add(key)
+                self._lens.setdefault(ns, set()).add(n)
+                self._len_count[(ns, n)] = self._len_count.get((ns, n), 0) + 1
+            m.last_used, m.stamp, m.seq = now, self._L, self._next_seq()
             self._od[key] = state
             self.bytes += state.nbytes
-            self._lens.setdefault(ns, set()).add(len(token_ids))
             while self.bytes > self.budget and self._od:
-                k, old = self._od.popitem(last=False)
-                self.bytes -= old.nbytes
-                self.evictions += 1
-                lens = self._lens.get(k[:-2])
-                if lens is not None and not any(kk[:-2] == k[:-2] and kk[-2] == k[-2] for kk in self._od):
-                    lens.discard(k[-2])
-            return True
+                self._evict_one()
+            return key in self._od
 
     def get_longest(self, model_id: str, cartridge_id: str, token_ids: Sequence[int], *, scope: str = "") -> Optional[tuple[int, HybridState]]:
         """Longest cached prefix of token_ids (exact boundary) inside `scope`. -> (prefix_len, state) or None."""
@@ -229,10 +436,38 @@ class PrefixStateCache:
                 st = self._od.get(key)
                 if st is not None:
                     self._od.move_to_end(key)
+                    m = self._meta[key]
+                    m.last_used, m.stamp, m.seq, m.dead = self._clock(), self._L, self._next_seq(), False
                     self.hits += 1
                     return n, st
             self.misses += 1
             return None
+
+    def mark_dead(self, model_id: str, cartridge_id: str, token_ids: Sequence[int], *, scope: str = "") -> bool:
+        """Flag an entry as never-reused: it is evicted before anything live. False if it is not cached."""
+        key = self._ns(model_id, cartridge_id, scope) + (len(token_ids), prefix_hash(token_ids))
+        with self._lock:
+            m = self._meta.get(key)
+            if m is None:
+                return False
+            m.dead = True
+            return True
+
+    def evict_session(self, session_id: str, *, scope: str = "", immediate: bool = True) -> int:
+        """Drop (or, with immediate=False, mark dead) entries owned only by `session_id` inside `scope`, except
+        branch points that a surviving entry (another session / shared prefix) still extends."""
+        with self._lock:
+            keys = self._session_victims(lambda k: k[3] == scope, session_id, None)
+            return self._retire(keys, immediate, "session_evictions")
+
+    def on_compaction(self, session_id: str, keep_token_ids: Optional[Sequence[int]] = None, *, model_id: str = "",
+                      cartridge_id: str = "", scope: str = "", immediate: bool = True) -> int:
+        """Context compaction rewrote `session_id`'s history: its pre-compaction states are dead. Prefixes of
+        `keep_token_ids` and branch points shared with other sessions survive."""
+        ns = self._ns(model_id, cartridge_id, scope)
+        with self._lock:
+            keys = self._session_victims(lambda k: k[:4] == ns, session_id, keep_token_ids)
+            return self._retire(keys, immediate, "compaction_evictions")
 
     def fork(self, state: HybridState, n: int = 1, *, residency=None, context_len: Optional[int] = None) -> "ForkSet":
         """n isolated children of `state` (see `fork_state`). With `residency` (an engram.residency.ResidencyManager)
@@ -260,6 +495,16 @@ class PrefixStateCache:
                 "evictions": self.evictions,
                 "rejected_oversize": self.rejected,
                 "layout_sig": self.layout.signature(),
+                "eviction": self.eviction,
+                "leaf_last": self.leaf_last,
+                "frontier_checkpoint": self.frontier_checkpoint,
+                "dead_evictions": self.dead_evictions,
+                "inner_evictions": self.inner_evictions,
+                "leaf_evictions": self.leaf_evictions,
+                "compaction_evictions": self.compaction_evictions,
+                "session_evictions": self.session_evictions,
+                "unaligned_skipped": self.unaligned_skipped,
+                "gds_clock_L": self._L,
             }
 
 

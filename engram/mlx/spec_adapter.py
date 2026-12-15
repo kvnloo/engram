@@ -18,6 +18,7 @@ class SpecPolicy:
     enabled_cohorts: frozenset = frozenset()  # default: spec off everywhere
     min_speedup: float = 1.10  # revert below this expected speedup
     window: int = 4  # rounds of rolling acceptance before the speedup check applies
+    compact_state: bool = False  # hold ONE compact state slot (fold the accepted prefix) instead of 1 + draft_len
 
     def allows(self, cohort: str) -> bool:
         return cohort in self.enabled_cohorts and cohort not in KILL_LIST
@@ -37,6 +38,8 @@ class SpecResult:
     reverted: bool = False
     reverted_reason: str = ""
     parity_failures: int = 0  # probe failures seen mid-run; the plain re-decode after a revert is exact
+    state_blocks_used: int = 0  # state slots a verifier holds: 1 compact, else 1 + draft_len (per-position checkpoints)
+    compact_folds: int = 0  # rollbacks resolved by folding the accepted prefix into the single compact slot
     notes: list = field(default_factory=list)
 
     @property
@@ -55,7 +58,8 @@ class SpecAdapter:
         if not self.policy.allows(cohort) or drafter is None:
             why = "kill_list" if cohort in KILL_LIST else "not_enabled"
             return SpecResult(self._plain(rt, ids, max_new), "plain", notes=[f"spec_off:{why}"])
-        res = SpecResult([], "spec")
+        compact = self.policy.compact_state
+        res = SpecResult([], "spec", state_blocks_used=1 if compact else 1 + self.draft_len)
         nxt = rt.start(list(ids))  # invariant: rt consumed ids+out; nxt is the target's pending greedy token
         out: list = []
         rounds = 0
@@ -69,10 +73,14 @@ class SpecAdapter:
             while n < len(draft) and draft[n] == preds[n]:
                 n += 1
             if n < len(draft):  # over-consumed the rejected suffix: roll back and re-feed only the confirmed prefix
-                rt.restore(snap)
                 res.rollbacks += 1
-                for x in feed[: n + 1]:
-                    rt.step(x)
+                if compact and hasattr(rt, "fold_accepted"):
+                    rt.fold_accepted(snap, feed[: n + 1])  # restore + advance by the accepted prefix in one fused call
+                    res.compact_folds += 1
+                else:
+                    rt.restore(snap)
+                    for x in feed[: n + 1]:
+                        rt.step(x)
             out.extend(feed[: n + 1])
             nxt = preds[n]
             res.drafted += len(draft)

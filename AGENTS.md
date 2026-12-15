@@ -6,6 +6,7 @@
   - `L1-B` (`engram/prefix_cache.py`): exact-boundary hybrid ShortConv + KV prefix state cache
   - `L1-C` (`engram/verified_store.py`): shared verified champions + failed-call graveyard
   - `L1-D` (`engram/cartridge_router.py`): fail-closed `(cartridge_id, verifier_suite, ple_enabled)` routing
+  - `L1-D` Weight-KB (`engram/weight_kb/`, `engram/mlx/weight_kb.py`): pure-stdlib `weight_kb/v1` atom registry + router; the MLX hot-swap/revocation adapter stays lazy and lease-gated
   - `engram/backends.py` & `engram/gpu_guard.py`: backend adapters + broker-lease GPU guard
   - `engram/gate_client.py`: `llm_gate` broker client (wire contract; `tests/support.py::MockGateBroker` is the executable reference)
   - `engram/types.py`, `engram/trace_sink.py`: Trace Zero receipts; z0id owns accounting, engram only reports

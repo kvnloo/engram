@@ -4,7 +4,17 @@ from .cache_store import TIERS, CacheStore, cacheable, make_keys, normalize_mess
 from .cartridge_router import CartridgeRouter, CartridgeSpec, RouteDecision
 from .gate_client import FORBIDDEN_ENV, GateClient, GateRefused, Lease
 from .gpu_guard import GPUBusy, busy_processes, gpu_opt_in, require_gpu_free
-from .prefix_cache import ForkParityError, ForkSet, HybridLayout, HybridState, PrefixStateCache, fork_state, prefix_hash, state_digest
+from .prefix_cache import (
+    INKLING2_MINI_LAYOUT,
+    ForkParityError,
+    ForkSet,
+    HybridLayout,
+    HybridState,
+    PrefixStateCache,
+    fork_state,
+    prefix_hash,
+    state_digest,
+)
 from .retirement import RetirementDecision, ScopedExactCache, ScopeRefused, resolve_retirement
 from .scheduler import BatchShape, KVPartitionRefused, Scheduler, SchedulerLimits
 from .z0_contract import PartitionKey, RetirementReceipt, RetirementRequest
@@ -43,6 +53,7 @@ __all__ = [
     "GraveyardRecord",
     "HybridLayout",
     "HybridState",
+    "INKLING2_MINI_LAYOUT",
     "MockBackend",
     "PrefixStateCache",
     "RouteDecision",

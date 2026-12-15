@@ -44,7 +44,11 @@ class BDecAdapter:
     model_id = "voltron-lfm3-q4g64-bdec"
 
     @classmethod
-    def load(cls, lease: Lease, **_: Any) -> "BDecAdapter":
+    def load(cls, lease: Lease, *, snap_dir: str | None = None, **kwargs: Any) -> Any:
         if lease is None or lease.role != "batch":
             raise PermissionError("BDecAdapter.load requires a granted batch lease")
-        raise NotImplementedError("live batched Dec is not wired; qualify on hardware behind the gate (see AGENTS.md)")
+        if snap_dir:
+            from .lfm3_adapter import Lfm3BDecAdapter
+
+            return Lfm3BDecAdapter.load(lease, snap_dir=snap_dir, **kwargs)
+        raise NotImplementedError("pass snap_dir to load via lfm3-mlx, or qualify legacy batched Dec on hardware behind the gate")

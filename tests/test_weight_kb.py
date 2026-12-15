@@ -131,7 +131,8 @@ class SchemaTests(TmpCase):
         self.assertEqual(hdr["model.a"]["dtype"], "BF16")
         self.assertEqual(os.path.getsize(p), start + 2 * (3 * 5 + 2 * 4))
         # byte layout is the public safetensors one: u64 LE header length, JSON, tensors sorted by key
-        raw = open(p, "rb").read()
+        with open(p, "rb") as f:
+            raw = f.read()
         n = struct.unpack("<Q", raw[:8])[0]
         self.assertEqual(json.loads(raw[8:8 + n])["model.a"]["data_offsets"], [0, 16])
         self.assertEqual([f for f in os.listdir(self.tmp) if ".tmp." in f], [])
@@ -139,7 +140,8 @@ class SchemaTests(TmpCase):
     def test_safetensors_rejects_corrupt_files(self):
         p = os.path.join(self.tmp, "t.safetensors")
         S.write_safetensors(p, {"x": rand_matrix(self.rng, 2, 2)})
-        raw = open(p, "rb").read()
+        with open(p, "rb") as f:
+            raw = f.read()
         for name, blob in (("trunc", raw[:-3]), ("short", raw[:5]), ("hugehdr", struct.pack("<Q", 10 ** 9) + raw[8:])):
             q = os.path.join(self.tmp, name)
             with open(q, "wb") as f:
@@ -196,7 +198,9 @@ class RegistryTests(TmpCase):
     def test_failed_save_does_not_publish(self):
         reg = self.make()
         reg.add_atom(rec("a1", "alpha"), rand_factors(self.rng))
-        gen, before = reg.doc["generation"], open(reg.path).read()
+        gen = reg.doc["generation"]
+        with open(reg.path, encoding="utf-8") as f:
+            before = f.read()
         orig = R._atomic_json
 
         def boom(*a, **k):
@@ -212,7 +216,9 @@ class RegistryTests(TmpCase):
         self.assertEqual(reg.doc["generation"], gen)
         self.assertEqual([a["atom_id"] for a in reg.atoms], ["a1"])
         self.assertEqual(reg.get("a1")["status"], "active")
-        self.assertEqual(open(reg.path).read(), before)
+        with open(reg.path, encoding="utf-8") as f:
+            after = f.read()
+        self.assertEqual(after, before)
 
     def test_swap_v1_to_v2_is_one_manifest_write(self):
         reg = self.make()
@@ -383,7 +389,8 @@ class RouterTests(TmpCase):
         self.assertEqual(hits[0]["chunk_id"], "c2")
         self.assertIn("[c2]", RT.TextRAGRetriever.format_context(hits))
         self.assertEqual(len(RT.TextRAGRetriever(chunks).chunks), 4)  # no registry => no filtering
-        json.dump(chunks, open(os.path.join(reg.root, "c.json"), "w"))
+        with open(os.path.join(reg.root, "c.json"), "w", encoding="utf-8") as f:
+            json.dump(chunks, f)
         self.assertEqual(len(RT.TextRAGRetriever(os.path.join(reg.root, "c.json"), reg.path).chunks), 2)
         r = RT.WeightRAGRouter(reg.doc, chunks)
         self.assertEqual(r.route("streaming scheduler tpu", min_score=0.0)[0][0], "tpu2")
@@ -428,7 +435,8 @@ class GuardTests(unittest.TestCase):
             path = os.path.join(ROOT, rel)
             if not os.path.exists(path):
                 continue
-            text = open(path, encoding="utf-8").read()
+            with open(path, encoding="utf-8") as f:
+                text = f.read()
             for pat in banned + ([] if rel.endswith(".md") else [ple]):
                 m = pat.search(text)
                 self.assertIsNone(m, f"{rel}: hygiene violation {pat.pattern!r} at {m and text[max(0, m.start() - 30):m.end() + 30]!r}")

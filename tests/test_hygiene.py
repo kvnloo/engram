@@ -11,7 +11,7 @@ ROOT = Path(__file__).resolve().parent.parent
 J = "".join
 
 PATTERNS = {
-    "absolute home path": J(["/Us", "ers/", "|/ho", "me/[a-z]"]),
+    "absolute home path": J(["/Us", "ers/", "|/ho", "me/[a-z]", "|/Vol", "umes/", "|/mn", "t/zer", "0models", "|~/work", "space", r"|~/\.her", "mes"]),
     "email address": r"[\w.+-]+@[\w-]+\.[a-z]{2,}",
     "token or key": J(
         [
@@ -28,6 +28,7 @@ PATTERNS = {
     "private network": J([r"tail", r"scale|\b100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.\d+\.\d+\b|\.ts\.net"]),
     "private host": J([r"\b(bo", r"at|gro", r"ot)\b"]),
     "private harness ref": J([r"ple-", r"harness"]),
+    "private repo ref": J([r"kvnloo/ho", r"me\b|z0-hill", r"climb\b"]),
 }
 
 

@@ -49,6 +49,7 @@ class MockGateBroker:
         self._srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         self._srv.bind(self.path)
         self._srv.listen(64)
+        self._srv.settimeout(0.05)
         self._stop = False
         self._thread = threading.Thread(target=self._serve, daemon=True)
         self._thread.start()
@@ -63,6 +64,10 @@ class MockGateBroker:
     def close(self, unlink: bool = True) -> None:
         self._stop = True
         try:
+            self._srv.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
+        try:
             self._srv.close()
         except OSError:
             pass
@@ -75,6 +80,8 @@ class MockGateBroker:
         while not self._stop:
             try:
                 conn, _ = self._srv.accept()
+            except socket.timeout:
+                continue
             except OSError:
                 return
             threading.Thread(target=self._handle, args=(conn,), daemon=True).start()

@@ -5,7 +5,7 @@ Loads ~10 GB of weights onto the GPU. It refuses to run unless ALL of these hold
   * `sysctl vm.swapusage` used swap < 4 GiB (override only with --max-swap-gib)
   * the llm_gate broker grants a batch lease (ADMIT)
 Run (from the engram repo root):
-  ENGRAM_ALLOW_GPU=1 ENGRAM_MLX_SRC=<voltron_mlx_fast>/src python3 benchmarks/dec_parity.py --out /tmp/engram_dec_parity.json
+  ENGRAM_ALLOW_GPU=1 ENGRAM_MLX_SRC=<mlx-runtime>/src python3 benchmarks/dec_parity.py --out /tmp/engram_dec_parity.json
 Nothing here is imported by the test suite.
 """
 from __future__ import annotations

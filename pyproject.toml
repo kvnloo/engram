@@ -1,15 +1,32 @@
 [build-system]
-requires = ["setuptools>=68"]
+requires = ["setuptools>=77"]
 build-backend = "setuptools.build_meta"
 
 [project]
 name = "engram-l1"
 version = "0.1.0"
-description = "Shared L1 response, hybrid prefix-state, cartridge-routed, and verified-memory cache for local SLMs"
+description = "Zero-dependency L1 response, hybrid prefix-state, verified-memory, and cartridge-routed cache for local SLMs"
 readme = "README.md"
-license = { text = "MIT" }
+license = "MIT"
+license-files = ["LICENSE"]
 requires-python = ">=3.10"
 dependencies = []
+keywords = ["llm", "slm", "mlx", "kv-cache", "prefix-caching", "inference", "local-ai"]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Intended Audience :: Developers",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Scientific/Engineering :: Artificial Intelligence",
+]
+
+[project.urls]
+Homepage = "https://github.com/kvnloo/engram"
+Repository = "https://github.com/kvnloo/engram"
+Issues = "https://github.com/kvnloo/engram/issues"
 
 [project.optional-dependencies]
 dev = ["pytest>=8.0"]
